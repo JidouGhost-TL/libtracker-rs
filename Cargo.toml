@@ -19,3 +19,8 @@ alloc = []
 [[test]]
 name = "tracker_suite"
 required-features = ["alloc"]
+
+[[bench]]
+name = "bench_tracker"
+harness = false
+required-features = ["std"]

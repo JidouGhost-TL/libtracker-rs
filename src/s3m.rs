@@ -21,6 +21,12 @@ pub const S3M_MAGIC_OFFSET: usize = 0x2C;
 
 const S3M_HEADER_LEN: usize = 0x60;
 
+/// Cumulative decoded PCM byte limit across all samples in a single S3M module (64 MiB).
+///
+/// Guards against S3M parapointer aliasing bombs where up to 255 instrument headers point
+/// at the same sample payload offset.
+const MAX_TOTAL_SAMPLE_BYTES: usize = 64 * 1024 * 1024;
+
 #[inline]
 fn read_u8(data: &[u8], off: usize) -> Result<u8> {
     data.get(off)
@@ -133,6 +139,7 @@ fn validate_s3m_structure(data: &[u8]) -> Result<()> {
     let ins_table_off = S3M_HEADER_LEN + ord_num;
     let pat_table_off = ins_table_off + ins_num * 2;
 
+    let mut total_decoded_bytes = 0usize;
     for i in 0..ins_num {
         let para = read_u16_le(data, ins_table_off + i * 2)? as usize;
         if para == 0 {
@@ -156,9 +163,19 @@ fn validate_s3m_structure(data: &[u8]) -> Result<()> {
             let flags = data[off + 0x1F];
             let bytes_per_frame = if (flags & 0x04) != 0 { 2usize } else { 1usize };
             let channels_mult = if (flags & 0x02) != 0 { 2usize } else { 1usize };
-            let byte_len = length
+            let decoded_bytes = length
                 .checked_mul(bytes_per_frame)
-                .and_then(|v| v.checked_mul(channels_mult))
+                .ok_or(Error::OutOfRange("s3m decoded sample len"))?;
+            total_decoded_bytes = total_decoded_bytes
+                .checked_add(decoded_bytes)
+                .ok_or(Error::OutOfRange("s3m total decoded sample bytes"))?;
+            if total_decoded_bytes > MAX_TOTAL_SAMPLE_BYTES {
+                return Err(Error::OutOfRange(
+                    "s3m total decoded sample bytes exceed 64 MiB limit",
+                ));
+            }
+            let byte_len = decoded_bytes
+                .checked_mul(channels_mult)
                 .ok_or(Error::OutOfRange("s3m sample len"))?;
             if length > 0 && sample_off.checked_add(byte_len).map_or(true, |e| e > data.len()) {
                 return Err(Error::UnexpectedEof("s3m sample payload"));
@@ -211,17 +228,21 @@ pub fn parse_s3m(data: &[u8]) -> Result<Module> {
         }
     }
 
-    // Order list: stop at 0xFF, skip 0xFE.
+    // Order list: stop at 0xFF, skip 0xFE, and build a remap table so Bxx position jumps
+    // land on the exact compacted order index.
     let mut order_table = Vec::new();
+    let mut order_remap = [None::<u8>; 256];
     for i in 0..ord_num {
         let entry = data[S3M_HEADER_LEN + i];
         if entry == 0xFF {
             break;
         }
         if entry == 0xFE {
+            order_remap[i] = Some(order_table.len().min(255) as u8);
             continue;
         }
         if (entry as usize) < pat_num {
+            order_remap[i] = Some(order_table.len().min(255) as u8);
             order_table.push(entry);
         }
     }
@@ -246,6 +267,7 @@ pub fn parse_s3m(data: &[u8]) -> Result<Module> {
 
     // Parse instruments.
     let mut instruments = Vec::with_capacity(ins_num);
+    let mut total_decoded_bytes = 0usize;
     for i in 0..ins_num {
         let para = read_u16_le(data, ins_table_off + i * 2)? as usize;
         if para == 0 {
@@ -296,9 +318,19 @@ pub fn parse_s3m(data: &[u8]) -> Result<Module> {
         let frames = length as usize;
         let bytes_per_frame = if is_16bit { 2usize } else { 1usize };
         let channels_mult = if is_stereo { 2usize } else { 1usize };
-        let byte_len = frames
+        let decoded_bytes = frames
             .checked_mul(bytes_per_frame)
-            .and_then(|v| v.checked_mul(channels_mult))
+            .ok_or(Error::OutOfRange("s3m decoded sample len"))?;
+        total_decoded_bytes = total_decoded_bytes
+            .checked_add(decoded_bytes)
+            .ok_or(Error::OutOfRange("s3m total decoded sample bytes"))?;
+        if total_decoded_bytes > MAX_TOTAL_SAMPLE_BYTES {
+            return Err(Error::OutOfRange(
+                "s3m total decoded sample bytes exceed 64 MiB limit",
+            ));
+        }
+        let byte_len = decoded_bytes
+            .checked_mul(channels_mult)
             .ok_or(Error::OutOfRange("s3m sample len"))?;
 
         let sample_data = if frames == 0 {
@@ -401,7 +433,13 @@ pub fn parse_s3m(data: &[u8]) -> Result<Module> {
         if end > data.len() {
             return Err(Error::UnexpectedEof("s3m pattern payload"));
         }
-        let cells = unpack_s3m_pattern(&data[off + 2..end], hdr.channels, &ch_remap)?;
+        let cells = unpack_s3m_pattern(
+            &data[off + 2..end],
+            hdr.channels,
+            &ch_remap,
+            &order_remap,
+            order_table.len(),
+        )?;
         patterns.push(Pattern {
             rows: 64,
             channels: hdr.channels,
@@ -457,6 +495,8 @@ fn unpack_s3m_pattern(
     packed: &[u8],
     channels: u8,
     ch_remap: &[Option<u8>; 32],
+    order_remap: &[Option<u8>; 256],
+    order_len: usize,
 ) -> Result<Vec<PatternCell>> {
     let mut cells = vec![PatternCell::default(); 64 * channels as usize];
     let mut row = 0usize;
@@ -517,7 +557,7 @@ fn unpack_s3m_pattern(
             let cmd = packed[pos];
             let info = packed[pos + 1];
             pos += 2;
-            let (fx, prm) = map_s3m_effect(cmd, info);
+            let (fx, prm) = map_s3m_effect(cmd, info, order_remap, order_len);
             effect = fx;
             effect_param = prm;
         }
@@ -538,21 +578,68 @@ fn unpack_s3m_pattern(
 
 /// Maps S3M letter commands (1='A' .. 26='Z') onto XM/ProTracker effect numbers.
 #[cfg(feature = "alloc")]
-fn map_s3m_effect(cmd: u8, info: u8) -> (u8, u8) {
+fn map_s3m_effect(
+    cmd: u8,
+    info: u8,
+    order_remap: &[Option<u8>; 256],
+    order_len: usize,
+) -> (u8, u8) {
     match cmd {
-        1 => (0x0F, info.min(0x1F)),       // Axx: Set Speed
-        2 => (0x0B, info),                 // Bxx: Position Jump
-        3 => (0x0D, info),                 // Cxx: Pattern Break
-        4 => (0x0A, info),                 // Dxy: Volume Slide
-        5 => (0x02, info),                 // Exx: Portamento Down
-        6 => (0x01, info),                 // Fxx: Portamento Up
-        7 => (0x03, info),                 // Gxx: Tone Portamento
-        8 => (0x04, info),                 // Hxy: Vibrato
-        10 => (0x00, info),                // Jxy: Arpeggio
-        15 => (0x09, info),                // Oxx: Sample Offset
-        20 => (0x0F, info.max(0x20)),      // Txx: Set Tempo (BPM)
-        22 => (0x10, info.min(64)),        // Vxx: Set Global Volume (XM 'G' = 16)
-        24 => (0x08, info.saturating_mul(2)), // Xxx: Set Panning (0..128 -> 0..255)
+        1 => (0x0F, info.min(0x1F)), // Axx: Set Speed
+        2 => {
+            // Bxx: Position Jump (remapped across skipped 0xFE markers)
+            let target = order_remap[info as usize].unwrap_or(order_len.min(255) as u8);
+            (0x0B, target)
+        }
+        3 => (0x0D, info), // Cxx: Pattern Break
+        4 => {
+            // Dxy: Volume Slide / Fine Volume Slide (DxF = fine up, DFy = fine down)
+            let hi = info >> 4;
+            let lo = info & 0x0F;
+            if lo == 0x0F && hi > 0 {
+                (0x0E, 0xA0 | hi)
+            } else if hi == 0x0F && lo > 0 {
+                (0x0E, 0xB0 | lo)
+            } else {
+                (0x0A, info)
+            }
+        }
+        5 => {
+            // Exx: Portamento Down (EFx = fine, EEx = extra-fine)
+            if info >= 0xF0 {
+                (0x0E, 0x20 | (info & 0x0F))
+            } else if info >= 0xE0 {
+                (0x21, 0x20 | (info & 0x0F))
+            } else {
+                (0x02, info)
+            }
+        }
+        6 => {
+            // Fxx: Portamento Up (FFx = fine, FEx = extra-fine)
+            if info >= 0xF0 {
+                (0x0E, 0x10 | (info & 0x0F))
+            } else if info >= 0xE0 {
+                (0x21, 0x10 | (info & 0x0F))
+            } else {
+                (0x01, info)
+            }
+        }
+        7 => (0x03, info),  // Gxx: Tone Portamento
+        8 => (0x04, info),  // Hxy: Vibrato
+        10 => (0x00, info), // Jxy: Arpeggio
+        15 => (0x09, info), // Oxx: Sample Offset
+        20 => {
+            // Txx: Set Tempo (>= 0x20) or Tempo Slide (0x01..=0x1F: T0x down, T1x up)
+            if info >= 0x20 {
+                (0x0F, info)
+            } else if info > 0 {
+                (0x22, info)
+            } else {
+                (0, 0)
+            }
+        }
+        22 => (0x10, info.min(64)),            // Vxx: Set Global Volume (XM 'G' = 16)
+        24 => (0x08, info.saturating_mul(2)),  // Xxx: Set Panning (0..128 -> 0..255)
         _ => (0, 0),
     }
 }

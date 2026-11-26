@@ -270,7 +270,7 @@ pub enum Note {
     NoteCut,
 }
 
-/// Single row/channel cell inside a [`Pattern`].
+/// Single row/channel cell inside a `Pattern`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct PatternCell {
     /// Note trigger or key-off / cut.

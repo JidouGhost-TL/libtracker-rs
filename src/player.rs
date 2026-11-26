@@ -6,16 +6,30 @@ use alloc::vec::Vec;
 
 use crate::bank::{EmptySampleBank, ExternalSampleBank, VoiceNoteOn, VoiceSink};
 use crate::error::{Error, Result};
-use crate::ir::{LoopMode, Module, Note, PatternCell, SampleData};
-use crate::math::{pow2_f64, VIBRATO_SINE};
+use crate::ir::{FrequencyMode, LoopMode, Module, Note, PatternCell, SampleData};
+use crate::math::{ceil_usize, floor_nonneg_f64, pow2_f64, VIBRATO_SINE};
 
 /// Default output sample rate in Hz (`44100`).
 pub const DEFAULT_SAMPLE_RATE: u32 = 44_100;
 
+/// Maximum supported output sample rate in Hz (`384000`).
+pub const MAX_SAMPLE_RATE: u32 = 384_000;
+
+/// Safe linear-mode semitone bounds (`-24.0` = C--2 .. `144.0` = C-12).
+const MIN_SEMITONE: f64 = -24.0;
+const MAX_SEMITONE: f64 = 144.0;
+
+/// Safe Amiga period bounds (ProTracker 428-based units: ~4 octaves above C-4 to ~6 octaves below).
+const MIN_AMIGA_PERIOD: f64 = 28.0;
+const MAX_AMIGA_PERIOD: f64 = 27_392.0;
+
+/// ProTracker C-2 / XM C-4 reference period.
+const AMIGA_C4_PERIOD: f64 = 428.0;
+
 /// Configuration for [`TrackerPlayer`] rendering and fade-out.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderConfig {
-    /// Output PCM sample rate in Hz (default `44100`).
+    /// Output PCM sample rate in Hz (`1..=384000`, default `44100`).
     pub sample_rate: u32,
     /// Full song loops to play before starting fade-out (`0` = play once, then tail).
     pub target_loops: u32,
@@ -48,8 +62,10 @@ impl RenderConfig {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.sample_rate == 0 {
-            return Err(Error::InvalidArgument("sample_rate must be non-zero"));
+        if self.sample_rate == 0 || self.sample_rate > MAX_SAMPLE_RATE {
+            return Err(Error::InvalidArgument(
+                "sample_rate must be in 1..=384000",
+            ));
         }
         if !self.fade_out_seconds.is_finite() || self.fade_out_seconds < 0.0 {
             return Err(Error::InvalidArgument(
@@ -128,13 +144,18 @@ struct ChannelState {
     note: u8,
     base_semitone: f64,
     target_semitone: f64,
+    base_period: f64,
+    target_period: f64,
     frequency_hz: f64,
     sample_pos: f64,
     ping_pong_reverse: bool,
     volume: i16,  // 0..=64
     panning: u8,  // 0..=255
+    volume_from_sample: bool,
+    panning_from_sample: bool,
     vol_env_tick: u16,
     pan_env_tick: u16,
+    env_just_reset: bool,
     fadeout: u16, // 0..=32768
     vibrato_phase: u8,
     vibrato_speed: u8,
@@ -164,13 +185,18 @@ impl ChannelState {
             note: 0,
             base_semitone: 48.0,
             target_semitone: 48.0,
+            base_period: AMIGA_C4_PERIOD,
+            target_period: AMIGA_C4_PERIOD,
             frequency_hz: 0.0,
             sample_pos: 0.0,
             ping_pong_reverse: false,
             volume: 64,
             panning: default_pan,
+            volume_from_sample: true,
+            panning_from_sample: false,
             vol_env_tick: 0,
             pan_env_tick: 0,
+            env_just_reset: false,
             fadeout: 32768,
             vibrato_phase: 0,
             vibrato_speed: 0,
@@ -213,13 +239,14 @@ pub struct TrackerPlayer {
     bpm: u16,
     global_volume: u8,
     samples_until_tick: f64,
-    total_frames_rendered: usize,
-    max_frames: usize,
+    sink_frame_accum: f64,
+    total_frames_rendered: u64,
+    max_frames: u64,
     loops_completed: u32,
     phase: PlayPhase,
-    fade_total_frames: usize,
-    fade_elapsed_frames: usize,
-    tail_remaining_frames: usize,
+    fade_total_frames: u64,
+    fade_elapsed_frames: u64,
+    tail_remaining_frames: u64,
     faded_out: bool,
     ended_naturally: bool,
     pending_jump_order: Option<usize>,
@@ -234,9 +261,10 @@ impl TrackerPlayer {
         if module.channels == 0 {
             return Err(Error::InvalidHeader("module has zero channels"));
         }
-        let max_frames = (config.max_seconds * config.sample_rate as f64) as usize;
-        let fade_total_frames = (config.fade_out_seconds * config.sample_rate as f64) as usize;
-        let tail_frames = (config.tail_seconds * config.sample_rate as f64) as usize;
+        let sr = f64::from(config.sample_rate);
+        let max_frames = ((config.max_seconds * sr) as u64).max(1);
+        let fade_total_frames = (config.fade_out_seconds * sr) as u64;
+        let tail_frames = (config.tail_seconds * sr) as u64;
 
         let mut channels = Vec::with_capacity(module.channels as usize);
         for ch in 0..(module.channels as usize) {
@@ -265,8 +293,9 @@ impl TrackerPlayer {
             bpm,
             global_volume,
             samples_until_tick: 0.0,
+            sink_frame_accum: 0.0,
             total_frames_rendered: 0,
-            max_frames: max_frames.max(1),
+            max_frames,
             loops_completed: 0,
             phase,
             fade_total_frames,
@@ -290,7 +319,7 @@ impl TrackerPlayer {
     /// Returns the active [`RenderConfig`].
     #[inline]
     #[must_use]
-    pub fn config(&self) -> RenderConfig {
+    pub const fn config(&self) -> RenderConfig {
         self.config
     }
 
@@ -309,6 +338,7 @@ impl TrackerPlayer {
         self.bpm = self.module.default_bpm.clamp(32, 255);
         self.global_volume = self.module.global_volume.min(64);
         self.samples_until_tick = 0.0;
+        self.sink_frame_accum = 0.0;
         self.total_frames_rendered = 0;
         self.loops_completed = 0;
         self.phase = if self.module.order_table.is_empty() || self.module.patterns.is_empty() {
@@ -318,7 +348,7 @@ impl TrackerPlayer {
         };
         self.fade_elapsed_frames = 0;
         self.tail_remaining_frames =
-            (self.config.tail_seconds * self.config.sample_rate as f64) as usize;
+            (self.config.tail_seconds * f64::from(self.config.sample_rate)) as u64;
         self.faded_out = false;
         self.ended_naturally = self.phase == PlayPhase::Finished;
         self.pending_jump_order = None;
@@ -336,6 +366,13 @@ impl TrackerPlayer {
     /// Solos a single channel (`Some(ch)`), or clears solo (`None`).
     pub fn set_solo_channel(&mut self, channel: Option<usize>) {
         self.solo_channel = channel;
+    }
+
+    /// Returns the number of playback channels in the loaded module.
+    #[inline]
+    #[must_use]
+    pub fn channel_count(&self) -> usize {
+        self.channels.len()
     }
 
     /// Returns the current order-table index.
@@ -369,7 +406,7 @@ impl TrackerPlayer {
     /// Returns the number of completed song loops so far.
     #[inline]
     #[must_use]
-    pub fn loops_completed(&self) -> u32 {
+    pub const fn loops_completed(&self) -> u32 {
         self.loops_completed
     }
 
@@ -380,44 +417,159 @@ impl TrackerPlayer {
         self.phase == PlayPhase::Finished
     }
 
+    /// Returns `true` while the player is actively ramping down during fade-out.
+    #[inline]
+    #[must_use]
+    pub fn is_fading(&self) -> bool {
+        self.phase == PlayPhase::FadingOut
+    }
+
+    /// Returns elapsed playback time in seconds (`frames_rendered / sample_rate`).
+    #[inline]
+    #[must_use]
+    pub fn elapsed_seconds(&self) -> f64 {
+        (self.total_frames_rendered as f64) / f64::from(self.config.sample_rate)
+    }
+
+    /// Returns cumulative stereo frames rendered so far.
+    #[inline]
+    #[must_use]
+    pub const fn frames_rendered(&self) -> u64 {
+        self.total_frames_rendered
+    }
+
+    /// Manually triggers a linear fade-out over [`RenderConfig::fade_out_seconds`].
+    pub fn start_fade_out(&mut self) {
+        if self.phase == PlayPhase::Playing {
+            if self.fade_total_frames == 0 {
+                self.faded_out = true;
+                self.phase = if self.tail_remaining_frames == 0 {
+                    PlayPhase::Finished
+                } else {
+                    PlayPhase::Tail
+                };
+            } else {
+                self.phase = PlayPhase::FadingOut;
+                self.fade_elapsed_frames = 0;
+            }
+        }
+    }
+
+    /// Returns a zero-allocation snapshot of a single channel's state, or `None` if out of range.
+    #[must_use]
+    pub fn channel_snapshot(&self, channel: usize) -> Option<ChannelSnapshot> {
+        let ch = self.channels.get(channel)?;
+        let (vol, pan) = self.effective_vol_pan(ch, None, None);
+        Some(ChannelSnapshot {
+            channel,
+            active: ch.active,
+            note: ch.note,
+            instrument: ch.instrument.map_or(0, |idx| (idx + 1) as u8),
+            volume: vol,
+            panning: pan,
+            frequency_hz: if ch.active { ch.frequency_hz as f32 } else { 0.0 },
+            muted: self.is_channel_silenced(channel, ch),
+        })
+    }
+
     /// Captures a snapshot of all channels' current playback state.
     #[must_use]
     pub fn channel_snapshots(&self) -> Vec<ChannelSnapshot> {
-        self.channels
-            .iter()
-            .enumerate()
-            .map(|(i, ch)| {
-                let (vol, pan) = self.effective_vol_pan(ch);
-                ChannelSnapshot {
-                    channel: i,
-                    active: ch.active,
-                    note: ch.note,
-                    instrument: ch.instrument.map_or(0, |idx| (idx + 1) as u8),
-                    volume: vol,
-                    panning: pan,
-                    frequency_hz: if ch.active { ch.frequency_hz as f32 } else { 0.0 },
-                    muted: self.is_channel_silenced(i, ch),
-                }
-            })
+        (0..self.channels.len())
+            .filter_map(|i| self.channel_snapshot(i))
             .collect()
     }
 
     /// Advances the sequencer by one tracker tick, emitting voice events to `sink`,
     /// and returns the duration of this tick in output samples (`sample_rate * 2.5 / bpm`).
+    ///
+    /// Advances fade-out, tail, and `max_seconds` frame counters so songs with fade-out or
+    /// tail durations terminate cleanly at [`Self::is_finished`].
     pub fn step_tick_to_sink<S: VoiceSink>(&mut self, sink: &mut S) -> f64 {
         if self.phase == PlayPhase::Finished {
             return 0.0;
         }
-        self.process_tick();
-        for i in 0..self.channels.len() {
-            let ch = &mut self.channels[i];
-            let note_on = ch.pending_note_on.take();
-            let note_off = core::mem::take(&mut ch.pending_note_off);
-            let note_cut = core::mem::take(&mut ch.pending_note_cut);
+        if self.total_frames_rendered >= self.max_frames {
+            self.phase = PlayPhase::Finished;
+            return 0.0;
+        }
 
-            let (vol, pan) = self.effective_vol_pan_raw(i);
-            let silenced = self.is_channel_silenced(i, &self.channels[i]);
-            let eff_vol = if silenced { 0.0 } else { vol };
+        if matches!(self.phase, PlayPhase::Playing | PlayPhase::FadingOut) {
+            self.process_tick();
+        }
+
+        let dt = self.samples_per_tick();
+        self.sink_frame_accum += dt;
+        let whole = self.sink_frame_accum as u64;
+        self.sink_frame_accum -= whole as f64;
+        let tick_frames = whole.max(1);
+
+        let fade_gain = match self.phase {
+            PlayPhase::Playing => 1.0_f32,
+            PlayPhase::FadingOut => {
+                if self.fade_total_frames == 0 {
+                    self.faded_out = true;
+                    self.phase = if self.tail_remaining_frames == 0 {
+                        PlayPhase::Finished
+                    } else {
+                        PlayPhase::Tail
+                    };
+                    0.0
+                } else {
+                    let rem = self.fade_total_frames.saturating_sub(self.fade_elapsed_frames);
+                    let gain = (rem as f32) / (self.fade_total_frames as f32);
+                    self.fade_elapsed_frames =
+                        self.fade_elapsed_frames.saturating_add(tick_frames);
+                    if self.fade_elapsed_frames >= self.fade_total_frames {
+                        self.faded_out = true;
+                        self.phase = if self.tail_remaining_frames == 0 {
+                            PlayPhase::Finished
+                        } else {
+                            PlayPhase::Tail
+                        };
+                    }
+                    gain
+                }
+            }
+            PlayPhase::Tail => {
+                if self.tail_remaining_frames == 0 {
+                    self.phase = PlayPhase::Finished;
+                    return 0.0;
+                }
+                self.tail_remaining_frames =
+                    self.tail_remaining_frames.saturating_sub(tick_frames);
+                if self.tail_remaining_frames == 0 {
+                    self.phase = PlayPhase::Finished;
+                }
+                if self.faded_out {
+                    0.0
+                } else {
+                    1.0
+                }
+            }
+            PlayPhase::Finished => return 0.0,
+        };
+
+        for i in 0..self.channels.len() {
+            let (note_on, note_off, note_cut) = {
+                let ch = &mut self.channels[i];
+                (
+                    ch.pending_note_on.take(),
+                    core::mem::take(&mut ch.pending_note_off),
+                    core::mem::take(&mut ch.pending_note_cut),
+                )
+            };
+
+            let ch = &self.channels[i];
+            let has_vol_env = ch
+                .instrument
+                .and_then(|idx| self.module.instruments.get(idx))
+                .is_some_and(|ins| ins.volume_envelope.enabled);
+            let released_without_vol_env = ch.key_off && !has_vol_env;
+
+            let (vol, pan) = self.effective_vol_pan(ch, None, None);
+            let silenced = self.is_channel_silenced(i, ch);
+            let eff_vol = if silenced { 0.0 } else { vol * fade_gain };
 
             if note_cut {
                 sink.note_cut(i);
@@ -426,7 +578,6 @@ impl TrackerPlayer {
             }
 
             if let Some(sample_offset) = note_on {
-                let ch = &self.channels[i];
                 if let (Some(inst_idx), Some(samp_idx)) = (ch.instrument, ch.sample) {
                     sink.note_on(
                         i,
@@ -441,12 +592,22 @@ impl TrackerPlayer {
                         },
                     );
                 }
-            } else if self.channels[i].active {
-                sink.set_pitch(i, self.channels[i].frequency_hz as f32);
-                sink.set_volume_pan(i, eff_vol, pan);
+            } else if ch.active && !note_cut {
+                sink.set_pitch(i, ch.frequency_hz as f32);
+                // Do not clobber hardware ADSR release with a zero-volume write immediately
+                // after note_off when the instrument has no software volume envelope.
+                if !released_without_vol_env {
+                    sink.set_volume_pan(i, eff_vol, pan);
+                }
             }
         }
-        self.samples_per_tick()
+
+        self.total_frames_rendered = self.total_frames_rendered.saturating_add(tick_frames);
+        if self.total_frames_rendered >= self.max_frames {
+            self.phase = PlayPhase::Finished;
+        }
+
+        dt
     }
 
     /// Renders stereo planar `f32` audio using only embedded module samples.
@@ -465,13 +626,15 @@ impl TrackerPlayer {
         let frames = left.len().min(right.len());
         let mut produced = 0usize;
         let ch_scale = 1.0_f32 / ((self.channels.len().max(1) as f32) * 0.5).max(1.0);
-        let gain = self.config.master_gain * ch_scale;
+        let master_gain = self.config.master_gain * ch_scale;
 
         while produced < frames && self.phase != PlayPhase::Finished {
-            if self.total_frames_rendered >= self.max_frames {
+            let max_rem = self.max_frames.saturating_sub(self.total_frames_rendered);
+            if max_rem == 0 {
                 self.phase = PlayPhase::Finished;
                 break;
             }
+
             if self.samples_until_tick <= 0.0 {
                 if matches!(self.phase, PlayPhase::Playing | PlayPhase::FadingOut) {
                     self.process_tick();
@@ -479,46 +642,89 @@ impl TrackerPlayer {
                 self.samples_until_tick += self.samples_per_tick();
             }
 
-            let fade_gain = match self.phase {
-                PlayPhase::Playing => 1.0_f32,
+            if self.phase == PlayPhase::FadingOut && self.fade_total_frames == 0 {
+                self.faded_out = true;
+                self.phase = PlayPhase::Tail;
+            }
+            if self.phase == PlayPhase::Tail && self.tail_remaining_frames == 0 {
+                self.phase = PlayPhase::Finished;
+                break;
+            }
+
+            let tick_rem = ceil_usize(self.samples_until_tick).max(1);
+            let phase_rem = match self.phase {
+                PlayPhase::Playing => u64::MAX,
+                PlayPhase::FadingOut => self
+                    .fade_total_frames
+                    .saturating_sub(self.fade_elapsed_frames),
+                PlayPhase::Tail => self.tail_remaining_frames,
+                PlayPhase::Finished => 0,
+            };
+
+            let block_len = (frames - produced)
+                .min(tick_rem)
+                .min(max_rem.min(usize::MAX as u64) as usize)
+                .min(phase_rem.min(usize::MAX as u64) as usize);
+            if block_len == 0 {
+                break;
+            }
+
+            let out_l = &mut left[produced..produced + block_len];
+            let out_r = &mut right[produced..produced + block_len];
+            out_l.fill(0.0);
+            out_r.fill(0.0);
+
+            self.mix_block(out_l, out_r, bank);
+
+            match self.phase {
+                PlayPhase::Playing => {
+                    for i in 0..block_len {
+                        out_l[i] = (out_l[i] * master_gain).clamp(-1.0, 1.0);
+                        out_r[i] = (out_r[i] * master_gain).clamp(-1.0, 1.0);
+                    }
+                }
                 PlayPhase::FadingOut => {
-                    if self.fade_total_frames == 0 {
+                    let inv_fade = master_gain / (self.fade_total_frames as f32);
+                    let start_rem = self
+                        .fade_total_frames
+                        .saturating_sub(self.fade_elapsed_frames);
+                    for i in 0..block_len {
+                        let rem = start_rem.saturating_sub(i as u64);
+                        let scale = (rem as f32) * inv_fade;
+                        out_l[i] = (out_l[i] * scale).clamp(-1.0, 1.0);
+                        out_r[i] = (out_r[i] * scale).clamp(-1.0, 1.0);
+                    }
+                    self.fade_elapsed_frames =
+                        self.fade_elapsed_frames.saturating_add(block_len as u64);
+                    if self.fade_elapsed_frames >= self.fade_total_frames {
                         self.faded_out = true;
                         self.phase = PlayPhase::Tail;
-                        0.0
-                    } else {
-                        let rem = self.fade_total_frames.saturating_sub(self.fade_elapsed_frames);
-                        self.fade_elapsed_frames += 1;
-                        if self.fade_elapsed_frames >= self.fade_total_frames {
-                            self.faded_out = true;
-                            self.phase = PlayPhase::Tail;
-                        }
-                        (rem as f32) / (self.fade_total_frames as f32)
                     }
                 }
                 PlayPhase::Tail => {
+                    let scale = if self.faded_out { 0.0 } else { master_gain };
+                    if scale == 0.0 {
+                        out_l.fill(0.0);
+                        out_r.fill(0.0);
+                    } else {
+                        for i in 0..block_len {
+                            out_l[i] = (out_l[i] * scale).clamp(-1.0, 1.0);
+                            out_r[i] = (out_r[i] * scale).clamp(-1.0, 1.0);
+                        }
+                    }
+                    self.tail_remaining_frames =
+                        self.tail_remaining_frames.saturating_sub(block_len as u64);
                     if self.tail_remaining_frames == 0 {
                         self.phase = PlayPhase::Finished;
-                        break;
-                    }
-                    self.tail_remaining_frames -= 1;
-                    if self.faded_out {
-                        0.0
-                    } else {
-                        1.0
                     }
                 }
-                PlayPhase::Finished => break,
-            };
+                PlayPhase::Finished => {}
+            }
 
-            let (l, r) = self.mix_frame(bank);
-            let scale = gain * fade_gain;
-            left[produced] = (l * scale).clamp(-1.0, 1.0);
-            right[produced] = (r * scale).clamp(-1.0, 1.0);
-
-            self.samples_until_tick -= 1.0;
-            self.total_frames_rendered += 1;
-            produced += 1;
+            self.samples_until_tick -= block_len as f64;
+            self.total_frames_rendered =
+                self.total_frames_rendered.saturating_add(block_len as u64);
+            produced += block_len;
         }
 
         produced
@@ -613,7 +819,7 @@ impl TrackerPlayer {
 
     #[inline]
     fn samples_per_tick(&self) -> f64 {
-        (self.config.sample_rate as f64) * 2.5 / (self.bpm.max(32) as f64)
+        f64::from(self.config.sample_rate) * 2.5 / f64::from(self.bpm.max(32))
     }
 
     #[inline]
@@ -625,16 +831,28 @@ impl TrackerPlayer {
         }
     }
 
-    fn effective_vol_pan_raw(&self, ch_idx: usize) -> (f32, f32) {
-        self.effective_vol_pan(&self.channels[ch_idx])
-    }
+    fn effective_vol_pan(
+        &self,
+        ch: &ChannelState,
+        ext_default_vol: Option<u8>,
+        ext_default_pan: Option<u8>,
+    ) -> (f32, f32) {
+        let raw_vol = if ch.volume_from_sample {
+            ext_default_vol.map_or(ch.volume, |v| i16::from(v.min(64)))
+        } else {
+            ch.volume
+        };
+        let raw_pan = if ch.panning_from_sample {
+            ext_default_pan.unwrap_or(ch.panning)
+        } else {
+            ch.panning
+        };
 
-    fn effective_vol_pan(&self, ch: &ChannelState) -> (f32, f32) {
-        let mut vol = (ch.volume.clamp(0, 64) as f32) / 64.0;
+        let mut vol = (raw_vol.clamp(0, 64) as f32) / 64.0;
         vol *= (self.global_volume.min(64) as f32) / 64.0;
         vol *= (ch.fadeout as f32) / 32768.0;
 
-        let mut pan = (ch.panning as f32) / 255.0;
+        let mut pan = (raw_pan as f32) / 255.0;
 
         if let Some(inst_idx) = ch.instrument {
             if let Some(inst) = self.module.instruments.get(inst_idx) {
@@ -656,6 +874,10 @@ impl TrackerPlayer {
             self.started = true;
             self.tick = 0;
             self.process_row();
+            // Clear env_just_reset flags without advancing tick-0 envelopes on Row 0.
+            for ch in &mut self.channels {
+                ch.env_just_reset = false;
+            }
             return;
         }
 
@@ -767,8 +989,22 @@ impl TrackerPlayer {
 
     fn apply_row_cell(&mut self, ch_idx: usize, cell: PatternCell) {
         let is_tone_porta = cell.effect == 0x03 || cell.effect == 0x05;
+        let freq_mode = self.module.frequency_mode;
 
-        // 1. Instrument change
+        // Restore base pitch when an arpeggio (0xy) or vibrato (4xy/6xy) was active on the
+        // previous row, so pitch never stays permanently detuned after the effect ends.
+        let prev_fx = self.channels[ch_idx].effect;
+        let prev_param = self.channels[ch_idx].effect_param;
+        let prev_pitch_mod =
+            (prev_fx == 0x00 && prev_param != 0) || prev_fx == 0x04 || prev_fx == 0x06;
+        if prev_pitch_mod && self.channels[ch_idx].active {
+            let note = self.channels[ch_idx].note;
+            let (_, _, c4) = self.current_sample_tuning(ch_idx, note);
+            let ch = &mut self.channels[ch_idx];
+            ch.frequency_hz = channel_base_hz(ch, freq_mode, c4);
+        }
+
+        // 1. Instrument change (or note-without-instrument sample-map update for multi-sample XM)
         if cell.instrument > 0 {
             let inst_idx = (cell.instrument as usize).saturating_sub(1);
             if let Some(inst) = self.module.instruments.get(inst_idx) {
@@ -776,21 +1012,38 @@ impl TrackerPlayer {
                 ch.instrument = Some(inst_idx);
                 let note_for_map = match cell.note {
                     Note::Pitch(n) => n,
-                    _ => ch.note.max(49),
+                    _ => {
+                        if ch.note == 0 {
+                            49
+                        } else {
+                            ch.note
+                        }
+                    }
                 };
                 if let Some(s_idx) = inst.sample_index_for_note(note_for_map) {
                     ch.sample = Some(s_idx);
                     if let Some(s) = inst.samples.get(s_idx) {
-                        ch.volume = s.volume.min(64) as i16;
+                        ch.volume = i16::from(s.volume.min(64));
+                        ch.volume_from_sample = true;
                         if self.module.format == crate::ir::Format::Xm {
                             ch.panning = s.panning;
+                            ch.panning_from_sample = true;
                         }
                     }
                 }
                 ch.vol_env_tick = 0;
                 ch.pan_env_tick = 0;
+                ch.env_just_reset = true;
                 ch.fadeout = 32768;
                 ch.key_off = false;
+            }
+        } else if let Note::Pitch(n) = cell.note {
+            if let Some(inst_idx) = self.channels[ch_idx].instrument {
+                if let Some(inst) = self.module.instruments.get(inst_idx) {
+                    if let Some(s_idx) = inst.sample_index_for_note(n) {
+                        self.channels[ch_idx].sample = Some(s_idx);
+                    }
+                }
             }
         }
 
@@ -798,26 +1051,34 @@ impl TrackerPlayer {
         match cell.note {
             Note::Pitch(n) => {
                 let (rel_note, finetune, c4_speed) = self.current_sample_tuning(ch_idx, n);
-                let semi = (n as f64 - 1.0) + (rel_note as f64) + (finetune as f64) / 128.0;
+                let semi = ((f64::from(n) - 1.0)
+                    + f64::from(rel_note)
+                    + f64::from(finetune) / 128.0)
+                    .clamp(MIN_SEMITONE, MAX_SEMITONE);
+                let period = semitone_to_amiga_period(semi);
                 let ch = &mut self.channels[ch_idx];
                 ch.note = n;
                 if is_tone_porta && ch.active {
                     ch.target_semitone = semi;
+                    ch.target_period = period;
                 } else {
                     ch.base_semitone = semi;
                     ch.target_semitone = semi;
-                    ch.frequency_hz = semitone_to_hz(semi, c4_speed);
+                    ch.base_period = period;
+                    ch.target_period = period;
+                    ch.frequency_hz = channel_base_hz(ch, freq_mode, c4_speed);
                     let offset = if cell.effect == 0x09 {
-                        (cell.effect_param as u32) * 256
+                        u32::from(cell.effect_param) * 256
                     } else {
                         0
                     };
-                    ch.sample_pos = offset as f64;
+                    ch.sample_pos = f64::from(offset);
                     ch.ping_pong_reverse = false;
                     ch.active = true;
                     ch.key_off = false;
                     ch.vol_env_tick = 0;
                     ch.pan_env_tick = 0;
+                    ch.env_just_reset = true;
                     ch.fadeout = 32768;
                     ch.pending_note_on = Some(offset);
                 }
@@ -832,12 +1093,14 @@ impl TrackerPlayer {
                     .is_some_and(|ins| ins.volume_envelope.enabled);
                 if !has_vol_env {
                     ch.volume = 0;
+                    ch.volume_from_sample = false;
                 }
             }
             Note::NoteCut => {
                 let ch = &mut self.channels[ch_idx];
                 ch.active = false;
                 ch.volume = 0;
+                ch.volume_from_sample = false;
                 ch.pending_note_cut = true;
             }
             Note::None => {}
@@ -847,10 +1110,22 @@ impl TrackerPlayer {
         let ch = &mut self.channels[ch_idx];
         ch.vol_col = cell.volume;
         match cell.volume {
-            0x10..=0x50 => ch.volume = (cell.volume - 0x10) as i16,
-            0x80..=0x8F => ch.volume = (ch.volume - (cell.volume & 0x0F) as i16).max(0),
-            0x90..=0x9F => ch.volume = (ch.volume + (cell.volume & 0x0F) as i16).min(64),
-            0xC0..=0xCF => ch.panning = (cell.volume & 0x0F) * 17,
+            0x10..=0x50 => {
+                ch.volume = i16::from(cell.volume - 0x10);
+                ch.volume_from_sample = false;
+            }
+            0x80..=0x8F => {
+                ch.volume = (ch.volume - i16::from(cell.volume & 0x0F)).max(0);
+                ch.volume_from_sample = false;
+            }
+            0x90..=0x9F => {
+                ch.volume = (ch.volume + i16::from(cell.volume & 0x0F)).min(64);
+                ch.volume_from_sample = false;
+            }
+            0xC0..=0xCF => {
+                ch.panning = (cell.volume & 0x0F) * 17;
+                ch.panning_from_sample = false;
+            }
             _ => {}
         }
 
@@ -885,19 +1160,21 @@ impl TrackerPlayer {
                     ch.vibrato_depth = param & 0x0F;
                 }
             }
-            0x08 => {
-                ch.panning = param;
-            }
-            0x0A => {
+            0x05 | 0x06 | 0x0A => {
                 if param > 0 {
                     ch.vol_slide_mem = param;
                 }
+            }
+            0x08 => {
+                ch.panning = param;
+                ch.panning_from_sample = false;
             }
             0x0B => {
                 self.pending_jump_order = Some(param as usize);
             }
             0x0C => {
-                ch.volume = (param.min(64)) as i16;
+                ch.volume = i16::from(param.min(64));
+                ch.volume_from_sample = false;
             }
             0x0D => {
                 let bcd_row = ((param >> 4) as usize) * 10 + ((param & 0x0F) as usize);
@@ -908,25 +1185,31 @@ impl TrackerPlayer {
                 let val = param & 0x0F;
                 match sub {
                     0x1 => {
-                        ch.base_semitone += (val as f64) / 16.0;
-                        let (_, _, c4) = self.current_sample_tuning(ch_idx, self.channels[ch_idx].note);
-                        self.channels[ch_idx].frequency_hz =
-                            semitone_to_hz(self.channels[ch_idx].base_semitone, c4);
+                        let note = self.channels[ch_idx].note;
+                        let (_, _, c4) = self.current_sample_tuning(ch_idx, note);
+                        slide_pitch_up(&mut self.channels[ch_idx], freq_mode, f64::from(val), c4);
                     }
                     0x2 => {
-                        ch.base_semitone -= (val as f64) / 16.0;
-                        let (_, _, c4) = self.current_sample_tuning(ch_idx, self.channels[ch_idx].note);
-                        self.channels[ch_idx].frequency_hz =
-                            semitone_to_hz(self.channels[ch_idx].base_semitone, c4);
+                        let note = self.channels[ch_idx].note;
+                        let (_, _, c4) = self.current_sample_tuning(ch_idx, note);
+                        slide_pitch_down(
+                            &mut self.channels[ch_idx],
+                            freq_mode,
+                            f64::from(val),
+                            c4,
+                        );
                     }
                     0xA => {
-                        ch.volume = (ch.volume + val as i16).min(64);
+                        ch.volume = (ch.volume + i16::from(val)).min(64);
+                        ch.volume_from_sample = false;
                     }
                     0xB => {
-                        ch.volume = (ch.volume - val as i16).max(0);
+                        ch.volume = (ch.volume - i16::from(val)).max(0);
+                        ch.volume_from_sample = false;
                     }
                     0xC if val == 0 => {
                         ch.volume = 0;
+                        ch.volume_from_sample = false;
                         ch.pending_note_cut = true;
                     }
                     _ => {}
@@ -936,12 +1219,40 @@ impl TrackerPlayer {
                 if param > 0 && param < 0x20 {
                     self.speed = param;
                 } else if param >= 0x20 {
-                    self.bpm = param as u16;
+                    self.bpm = u16::from(param);
                 }
             }
             0x10 => {
                 // XM 'Gxx': Set global volume
                 self.global_volume = param.min(64);
+            }
+            0x21 => {
+                // XM 'X1x'/'X2x' & S3M 'FEx'/'EEx': Extra-fine portamento (1/4 unit)
+                let sub = param >> 4;
+                let val = param & 0x0F;
+                match sub {
+                    0x1 => {
+                        let note = self.channels[ch_idx].note;
+                        let (_, _, c4) = self.current_sample_tuning(ch_idx, note);
+                        slide_pitch_up(
+                            &mut self.channels[ch_idx],
+                            freq_mode,
+                            f64::from(val) * 0.25,
+                            c4,
+                        );
+                    }
+                    0x2 => {
+                        let note = self.channels[ch_idx].note;
+                        let (_, _, c4) = self.current_sample_tuning(ch_idx, note);
+                        slide_pitch_down(
+                            &mut self.channels[ch_idx],
+                            freq_mode,
+                            f64::from(val) * 0.25,
+                            c4,
+                        );
+                    }
+                    _ => {}
+                }
             }
             _ => {}
         }
@@ -949,70 +1260,92 @@ impl TrackerPlayer {
 
     fn process_subtick_effects(&mut self) {
         let num_ch = self.channels.len();
+        let freq_mode = self.module.frequency_mode;
+
         for ch_idx in 0..num_ch {
             let (vol_col, fx, param, note) = {
                 let ch = &self.channels[ch_idx];
                 (ch.vol_col, ch.effect, ch.effect_param, ch.note)
             };
-            let (_, _, c4) = self.current_sample_tuning(ch_idx, note);
-            let ch = &mut self.channels[ch_idx];
 
             // Volume column slides
             match vol_col {
-                0x60..=0x6F => ch.volume = (ch.volume - (vol_col & 0x0F) as i16).max(0),
-                0x70..=0x7F => ch.volume = (ch.volume + (vol_col & 0x0F) as i16).min(64),
+                0x60..=0x6F => {
+                    let ch = &mut self.channels[ch_idx];
+                    ch.volume = (ch.volume - i16::from(vol_col & 0x0F)).max(0);
+                    ch.volume_from_sample = false;
+                }
+                0x70..=0x7F => {
+                    let ch = &mut self.channels[ch_idx];
+                    ch.volume = (ch.volume + i16::from(vol_col & 0x0F)).min(64);
+                    ch.volume_from_sample = false;
+                }
                 _ => {}
             }
 
+            let needs_tuning =
+                (fx == 0x00 && param != 0) || matches!(fx, 0x01..=0x06);
+            let c4 = if needs_tuning {
+                self.current_sample_tuning(ch_idx, note).2
+            } else {
+                8363
+            };
+
+            let ch = &mut self.channels[ch_idx];
             match fx {
                 0x00 if param != 0 => {
                     let offset = match self.tick % 3 {
-                        1 => (ch.arpeggio_param >> 4) as f64,
-                        2 => (ch.arpeggio_param & 0x0F) as f64,
+                        1 => f64::from(ch.arpeggio_param >> 4),
+                        2 => f64::from(ch.arpeggio_param & 0x0F),
                         _ => 0.0,
                     };
-                    ch.frequency_hz = semitone_to_hz(ch.base_semitone + offset, c4);
+                    ch.frequency_hz = match freq_mode {
+                        FrequencyMode::Linear => semitone_to_hz(ch.base_semitone + offset, c4),
+                        FrequencyMode::Amiga => {
+                            amiga_period_to_hz(ch.base_period, c4) * pow2_f64(offset / 12.0)
+                        }
+                    };
                 }
                 0x01 => {
-                    ch.base_semitone += (ch.porta_up_mem as f64) / 16.0;
-                    ch.frequency_hz = semitone_to_hz(ch.base_semitone, c4);
+                    slide_pitch_up(ch, freq_mode, f64::from(ch.porta_up_mem), c4);
                 }
                 0x02 => {
-                    ch.base_semitone -= (ch.porta_down_mem as f64) / 16.0;
-                    ch.frequency_hz = semitone_to_hz(ch.base_semitone, c4);
+                    slide_pitch_down(ch, freq_mode, f64::from(ch.porta_down_mem), c4);
                 }
                 0x03 => {
-                    let step = (ch.tone_porta_speed as f64) / 16.0;
-                    if ch.base_semitone < ch.target_semitone {
-                        ch.base_semitone = (ch.base_semitone + step).min(ch.target_semitone);
-                    } else if ch.base_semitone > ch.target_semitone {
-                        ch.base_semitone = (ch.base_semitone - step).max(ch.target_semitone);
-                    }
-                    ch.frequency_hz = semitone_to_hz(ch.base_semitone, c4);
+                    apply_tone_porta(ch, freq_mode, c4);
                 }
                 0x04 => {
-                    let idx = (ch.vibrato_phase & 31) as usize;
-                    let amp = (VIBRATO_SINE[idx] as f64) / 255.0;
-                    let sign = if (ch.vibrato_phase & 32) != 0 { -1.0 } else { 1.0 };
-                    let delta = sign * amp * (ch.vibrato_depth as f64) / 8.0;
-                    ch.frequency_hz = semitone_to_hz(ch.base_semitone + delta, c4);
-                    ch.vibrato_phase = ch.vibrato_phase.wrapping_add(ch.vibrato_speed);
+                    apply_vibrato(ch, freq_mode, c4);
+                }
+                0x05 => {
+                    apply_tone_porta(ch, freq_mode, c4);
+                    apply_vol_slide(ch);
+                }
+                0x06 => {
+                    apply_vibrato(ch, freq_mode, c4);
+                    apply_vol_slide(ch);
                 }
                 0x0A => {
-                    let up = (ch.vol_slide_mem >> 4) as i16;
-                    let down = (ch.vol_slide_mem & 0x0F) as i16;
-                    if up > 0 {
-                        ch.volume = (ch.volume + up).min(64);
-                    } else {
-                        ch.volume = (ch.volume - down).max(0);
-                    }
+                    apply_vol_slide(ch);
                 }
                 0x0E => {
                     let sub = param >> 4;
                     let val = param & 0x0F;
                     if sub == 0xC && self.tick == val {
                         ch.volume = 0;
+                        ch.volume_from_sample = false;
                         ch.pending_note_cut = true;
+                    }
+                }
+                0x22 => {
+                    // S3M T0x (tempo slide down) / T1x (tempo slide up), clamped to 32..=255.
+                    let sub = param >> 4;
+                    let val = u16::from(param & 0x0F);
+                    if sub == 0 {
+                        self.bpm = self.bpm.saturating_sub(val).max(32);
+                    } else if sub == 1 {
+                        self.bpm = self.bpm.saturating_add(val).min(255);
                     }
                 }
                 _ => {}
@@ -1022,6 +1355,10 @@ impl TrackerPlayer {
 
     fn advance_envelopes(&mut self) {
         for ch in &mut self.channels {
+            if ch.env_just_reset {
+                ch.env_just_reset = false;
+                continue;
+            }
             if !ch.active {
                 continue;
             }
@@ -1064,17 +1401,19 @@ impl TrackerPlayer {
         }
     }
 
-    fn mix_frame<B: ExternalSampleBank>(&mut self, bank: &B) -> (f32, f32) {
-        let mut out_l = 0.0_f32;
-        let mut out_r = 0.0_f32;
-        let sr = self.config.sample_rate as f64;
+    /// Mixes a tick-bounded sub-block in a channel-outer, sample-inner loop.
+    ///
+    /// Resolves instruments, samples, external sample banks, envelopes, gains, and
+    /// resampling step once per channel per block rather than once per output sample.
+    fn mix_block<B: ExternalSampleBank>(&mut self, out_l: &mut [f32], out_r: &mut [f32], bank: &B) {
+        let block_len = out_l.len();
+        let sr = f64::from(self.config.sample_rate);
         let interp = self.config.linear_interpolation;
 
         for ch_idx in 0..self.channels.len() {
             if !self.channels[ch_idx].active {
                 continue;
             }
-            let silenced = self.is_channel_silenced(ch_idx, &self.channels[ch_idx]);
             let (inst_idx, samp_idx) = match (
                 self.channels[ch_idx].instrument,
                 self.channels[ch_idx].sample,
@@ -1091,27 +1430,26 @@ impl TrackerPlayer {
                 continue;
             };
 
-            let (mut vol, mut pan) = self.effective_vol_pan(&self.channels[ch_idx]);
-            let ch = &mut self.channels[ch_idx];
-            let step = ch.frequency_hz / sr;
+            let silenced = self.is_channel_silenced(ch_idx, &self.channels[ch_idx]);
+            let base_step = self.channels[ch_idx].frequency_hz / sr;
 
-            let sample_val = match &sample.data {
+            match &sample.data {
                 SampleData::External => {
                     if let Some(ext) = bank.resolve_sample(inst_idx, samp_idx, &sample.name) {
-                        if let Some(v) = ext.volume {
-                            vol = (v.min(64) as f32) / 64.0
-                                * (self.global_volume.min(64) as f32)
-                                / 64.0;
-                        }
-                        if let Some(p) = ext.panning {
-                            pan = (p as f32) / 255.0;
-                        }
-                        let ext_step = if ext.sample_rate > 0 && sample.c4_speed > 0 {
-                            step * (ext.sample_rate as f64) / (sample.c4_speed as f64)
+                        let (vol, pan) =
+                            self.effective_vol_pan(&self.channels[ch_idx], ext.volume, ext.panning);
+                        let (gain_l, gain_r) = if silenced {
+                            (0.0, 0.0)
                         } else {
-                            step
+                            (vol * (1.0 - pan), vol * pan)
                         };
-                        read_and_advance_i16(
+                        let ext_step = if ext.sample_rate > 0 && sample.c4_speed > 0 {
+                            base_step * f64::from(ext.sample_rate) / f64::from(sample.c4_speed)
+                        } else {
+                            base_step
+                        };
+                        let ch = &mut self.channels[ch_idx];
+                        mix_pcm_block(
                             ext.pcm,
                             ext.loop_start as usize,
                             ext.loop_length as usize,
@@ -1121,43 +1459,66 @@ impl TrackerPlayer {
                             &mut ch.active,
                             ext_step,
                             interp,
-                        )
-                    } else {
-                        0.0
+                            gain_l,
+                            gain_r,
+                            out_l,
+                            out_r,
+                            block_len,
+                        );
                     }
                 }
-                SampleData::Pcm8(pcm) => read_and_advance_i8(
-                    pcm,
-                    sample.loop_start as usize,
-                    sample.loop_length as usize,
-                    sample.loop_mode,
-                    &mut ch.sample_pos,
-                    &mut ch.ping_pong_reverse,
-                    &mut ch.active,
-                    step,
-                    interp,
-                ),
-                SampleData::Pcm16(pcm) => read_and_advance_i16(
-                    pcm,
-                    sample.loop_start as usize,
-                    sample.loop_length as usize,
-                    sample.loop_mode,
-                    &mut ch.sample_pos,
-                    &mut ch.ping_pong_reverse,
-                    &mut ch.active,
-                    step,
-                    interp,
-                ),
-            };
-
-            if !silenced {
-                let s = sample_val * vol;
-                out_l += s * (1.0 - pan);
-                out_r += s * pan;
+                SampleData::Pcm8(pcm) => {
+                    let (vol, pan) = self.effective_vol_pan(&self.channels[ch_idx], None, None);
+                    let (gain_l, gain_r) = if silenced {
+                        (0.0, 0.0)
+                    } else {
+                        (vol * (1.0 - pan), vol * pan)
+                    };
+                    let ch = &mut self.channels[ch_idx];
+                    mix_pcm_block(
+                        pcm,
+                        sample.loop_start as usize,
+                        sample.loop_length as usize,
+                        sample.loop_mode,
+                        &mut ch.sample_pos,
+                        &mut ch.ping_pong_reverse,
+                        &mut ch.active,
+                        base_step,
+                        interp,
+                        gain_l,
+                        gain_r,
+                        out_l,
+                        out_r,
+                        block_len,
+                    );
+                }
+                SampleData::Pcm16(pcm) => {
+                    let (vol, pan) = self.effective_vol_pan(&self.channels[ch_idx], None, None);
+                    let (gain_l, gain_r) = if silenced {
+                        (0.0, 0.0)
+                    } else {
+                        (vol * (1.0 - pan), vol * pan)
+                    };
+                    let ch = &mut self.channels[ch_idx];
+                    mix_pcm_block(
+                        pcm,
+                        sample.loop_start as usize,
+                        sample.loop_length as usize,
+                        sample.loop_mode,
+                        &mut ch.sample_pos,
+                        &mut ch.ping_pong_reverse,
+                        &mut ch.active,
+                        base_step,
+                        interp,
+                        gain_l,
+                        gain_r,
+                        out_l,
+                        out_r,
+                        block_len,
+                    );
+                }
             }
         }
-
-        (out_l, out_r)
     }
 }
 
@@ -1185,13 +1546,140 @@ fn advance_env_tick(env: &crate::ir::Envelope, tick: &mut u16, key_off: bool) {
 
 #[inline]
 fn semitone_to_hz(semitone: f64, c4_speed: u32) -> f64 {
+    let s = semitone.clamp(MIN_SEMITONE, MAX_SEMITONE);
     // Note 49 (semitone index 48.0) is C-4 -> c4_speed Hz.
-    (c4_speed as f64) * pow2_f64((semitone - 48.0) / 12.0)
+    f64::from(c4_speed) * pow2_f64((s - 48.0) / 12.0)
+}
+
+#[inline]
+fn semitone_to_amiga_period(semitone: f64) -> f64 {
+    let s = semitone.clamp(MIN_SEMITONE, MAX_SEMITONE);
+    (AMIGA_C4_PERIOD * pow2_f64((48.0 - s) / 12.0)).clamp(MIN_AMIGA_PERIOD, MAX_AMIGA_PERIOD)
+}
+
+#[inline]
+fn amiga_period_to_hz(period: f64, c4_speed: u32) -> f64 {
+    let p = period.clamp(MIN_AMIGA_PERIOD, MAX_AMIGA_PERIOD);
+    (AMIGA_C4_PERIOD * f64::from(c4_speed)) / p
+}
+
+#[inline]
+fn channel_base_hz(ch: &ChannelState, mode: FrequencyMode, c4_speed: u32) -> f64 {
+    match mode {
+        FrequencyMode::Linear => semitone_to_hz(ch.base_semitone, c4_speed),
+        FrequencyMode::Amiga => amiga_period_to_hz(ch.base_period, c4_speed),
+    }
+}
+
+#[inline]
+fn slide_pitch_up(ch: &mut ChannelState, mode: FrequencyMode, units: f64, c4_speed: u32) {
+    match mode {
+        FrequencyMode::Linear => {
+            ch.base_semitone = (ch.base_semitone + units / 16.0).clamp(MIN_SEMITONE, MAX_SEMITONE);
+            ch.frequency_hz = semitone_to_hz(ch.base_semitone, c4_speed);
+        }
+        FrequencyMode::Amiga => {
+            ch.base_period = (ch.base_period - units).clamp(MIN_AMIGA_PERIOD, MAX_AMIGA_PERIOD);
+            ch.frequency_hz = amiga_period_to_hz(ch.base_period, c4_speed);
+        }
+    }
+}
+
+#[inline]
+fn slide_pitch_down(ch: &mut ChannelState, mode: FrequencyMode, units: f64, c4_speed: u32) {
+    match mode {
+        FrequencyMode::Linear => {
+            ch.base_semitone = (ch.base_semitone - units / 16.0).clamp(MIN_SEMITONE, MAX_SEMITONE);
+            ch.frequency_hz = semitone_to_hz(ch.base_semitone, c4_speed);
+        }
+        FrequencyMode::Amiga => {
+            ch.base_period = (ch.base_period + units).clamp(MIN_AMIGA_PERIOD, MAX_AMIGA_PERIOD);
+            ch.frequency_hz = amiga_period_to_hz(ch.base_period, c4_speed);
+        }
+    }
+}
+
+#[inline]
+fn apply_tone_porta(ch: &mut ChannelState, mode: FrequencyMode, c4_speed: u32) {
+    match mode {
+        FrequencyMode::Linear => {
+            let step = f64::from(ch.tone_porta_speed) / 16.0;
+            if ch.base_semitone < ch.target_semitone {
+                ch.base_semitone = (ch.base_semitone + step).min(ch.target_semitone);
+            } else if ch.base_semitone > ch.target_semitone {
+                ch.base_semitone = (ch.base_semitone - step).max(ch.target_semitone);
+            }
+            ch.base_semitone = ch.base_semitone.clamp(MIN_SEMITONE, MAX_SEMITONE);
+            ch.frequency_hz = semitone_to_hz(ch.base_semitone, c4_speed);
+        }
+        FrequencyMode::Amiga => {
+            let step = f64::from(ch.tone_porta_speed);
+            if ch.base_period < ch.target_period {
+                ch.base_period = (ch.base_period + step).min(ch.target_period);
+            } else if ch.base_period > ch.target_period {
+                ch.base_period = (ch.base_period - step).max(ch.target_period);
+            }
+            ch.base_period = ch.base_period.clamp(MIN_AMIGA_PERIOD, MAX_AMIGA_PERIOD);
+            ch.frequency_hz = amiga_period_to_hz(ch.base_period, c4_speed);
+        }
+    }
+}
+
+#[inline]
+fn apply_vibrato(ch: &mut ChannelState, mode: FrequencyMode, c4_speed: u32) {
+    let idx = (ch.vibrato_phase & 31) as usize;
+    let amp = f64::from(VIBRATO_SINE[idx]) / 255.0;
+    let sign = if (ch.vibrato_phase & 32) != 0 {
+        -1.0
+    } else {
+        1.0
+    };
+    match mode {
+        FrequencyMode::Linear => {
+            let delta = sign * amp * f64::from(ch.vibrato_depth) / 8.0;
+            ch.frequency_hz = semitone_to_hz(ch.base_semitone + delta, c4_speed);
+        }
+        FrequencyMode::Amiga => {
+            let delta_period = sign * amp * f64::from(ch.vibrato_depth) * 2.0;
+            ch.frequency_hz = amiga_period_to_hz(ch.base_period + delta_period, c4_speed);
+        }
+    }
+    ch.vibrato_phase = ch.vibrato_phase.wrapping_add(ch.vibrato_speed);
+}
+
+#[inline]
+fn apply_vol_slide(ch: &mut ChannelState) {
+    let up = i16::from(ch.vol_slide_mem >> 4);
+    let down = i16::from(ch.vol_slide_mem & 0x0F);
+    if up > 0 {
+        ch.volume = (ch.volume + up).min(64);
+    } else {
+        ch.volume = (ch.volume - down).max(0);
+    }
+    ch.volume_from_sample = false;
+}
+
+trait PcmSample: Copy {
+    fn to_norm_f32(self) -> f32;
+}
+
+impl PcmSample for i8 {
+    #[inline]
+    fn to_norm_f32(self) -> f32 {
+        f32::from(self) * (1.0 / 128.0)
+    }
+}
+
+impl PcmSample for i16 {
+    #[inline]
+    fn to_norm_f32(self) -> f32 {
+        f32::from(self) * (1.0 / 32768.0)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn read_and_advance_i8(
-    pcm: &[i8],
+fn mix_pcm_block<T: PcmSample>(
+    pcm: &[T],
     loop_start: usize,
     loop_len: usize,
     loop_mode: LoopMode,
@@ -1200,76 +1688,93 @@ fn read_and_advance_i8(
     active: &mut bool,
     step: f64,
     interp: bool,
-) -> f32 {
-    if pcm.is_empty() {
+    gain_l: f32,
+    gain_r: f32,
+    out_l: &mut [f32],
+    out_r: &mut [f32],
+    block_len: usize,
+) {
+    let len = pcm.len();
+    if len == 0 {
         *active = false;
-        return 0.0;
+        return;
     }
-    let idx = (*pos) as usize;
-    if idx >= pcm.len() {
-        *active = false;
-        return 0.0;
+
+    let has_loop = loop_mode != LoopMode::None
+        && loop_len > 0
+        && loop_start < len
+        && loop_start.saturating_add(loop_len) <= len;
+    let loop_end = if has_loop { loop_start + loop_len } else { len };
+    let silent = gain_l == 0.0 && gain_r == 0.0;
+
+    for i in 0..block_len {
+        let idx = (*pos) as usize;
+        if idx >= len {
+            *active = false;
+            return;
+        }
+        if !silent {
+            let s0 = pcm[idx].to_norm_f32();
+            let sample_val = if interp {
+                let next_idx = if has_loop && idx >= loop_start && idx < loop_end {
+                    if idx + 1 < loop_end {
+                        idx + 1
+                    } else if loop_mode == LoopMode::Forward {
+                        loop_start
+                    } else {
+                        // PingPong: reflect at loop_end - 1 without reading past loop_end.
+                        idx
+                    }
+                } else if idx + 1 < len {
+                    idx + 1
+                } else {
+                    idx
+                };
+                let s1 = pcm[next_idx].to_norm_f32();
+                let frac = (*pos - (idx as f64)) as f32;
+                s0 + (s1 - s0) * frac
+            } else {
+                s0
+            };
+            out_l[i] += sample_val * gain_l;
+            out_r[i] += sample_val * gain_r;
+        }
+        advance_sample_pos(
+            len,
+            loop_start,
+            loop_len,
+            loop_mode,
+            has_loop,
+            pos,
+            reverse,
+            active,
+            step,
+        );
+        if !*active {
+            return;
+        }
     }
-    let s0 = (pcm[idx] as f32) / 128.0;
-    let out = if interp && idx + 1 < pcm.len() {
-        let s1 = (pcm[idx + 1] as f32) / 128.0;
-        let frac = (*pos - (idx as f64)) as f32;
-        s0 + (s1 - s0) * frac
-    } else {
-        s0
-    };
-    advance_sample_pos(pcm.len(), loop_start, loop_len, loop_mode, pos, reverse, active, step);
-    out
 }
 
 #[allow(clippy::too_many_arguments)]
-fn read_and_advance_i16(
-    pcm: &[i16],
-    loop_start: usize,
-    loop_len: usize,
-    loop_mode: LoopMode,
-    pos: &mut f64,
-    reverse: &mut bool,
-    active: &mut bool,
-    step: f64,
-    interp: bool,
-) -> f32 {
-    if pcm.is_empty() {
-        *active = false;
-        return 0.0;
-    }
-    let idx = (*pos) as usize;
-    if idx >= pcm.len() {
-        *active = false;
-        return 0.0;
-    }
-    let s0 = (pcm[idx] as f32) / 32768.0;
-    let out = if interp && idx + 1 < pcm.len() {
-        let s1 = (pcm[idx + 1] as f32) / 32768.0;
-        let frac = (*pos - (idx as f64)) as f32;
-        s0 + (s1 - s0) * frac
-    } else {
-        s0
-    };
-    advance_sample_pos(pcm.len(), loop_start, loop_len, loop_mode, pos, reverse, active, step);
-    out
-}
-
-#[allow(clippy::too_many_arguments)]
+#[inline]
 fn advance_sample_pos(
     len: usize,
     loop_start: usize,
     loop_len: usize,
     loop_mode: LoopMode,
+    has_loop: bool,
     pos: &mut f64,
     reverse: &mut bool,
     active: &mut bool,
     step: f64,
 ) {
-    let has_loop = loop_mode != LoopMode::None && loop_len > 0 && loop_start + loop_len <= len;
+    if !step.is_finite() || step <= 0.0 {
+        return;
+    }
     if !has_loop {
         *pos += step;
-        if (*pos) as usize >= len {
+        if *pos >= (len as f64) {
             *active = false;
         }
         return;
@@ -1284,22 +1789,51 @@ fn advance_sample_pos(
             *pos += step;
             if *pos >= le {
                 let over = *pos - ls;
-                *pos = ls + (over - ((over / ll) as u64 as f64) * ll);
+                let rem = over - floor_nonneg_f64(over / ll) * ll;
+                *pos = ls + rem;
+                // Guard against FP rounding leaving *pos at or past le.
+                if *pos >= le || *pos < ls {
+                    *pos = ls;
+                }
             }
         }
         LoopMode::PingPong => {
-            if *reverse {
-                *pos -= step;
-                if *pos < ls {
-                    *pos = ls + (ls - *pos).min(ll - 1.0).max(0.0);
-                    *reverse = false;
-                }
-            } else {
+            if loop_len <= 1 {
+                *pos = ls;
+                *reverse = false;
+                return;
+            }
+            if !*reverse && *pos < ls {
                 *pos += step;
-                if *pos >= le {
-                    *pos = (le - 1.0 - (*pos - le)).max(ls);
-                    *reverse = true;
+                if *pos < le - 1.0 {
+                    return;
                 }
+            }
+            // O(1) triangle-wave reflection over [ls, le - 1.0] for arbitrary step sizes.
+            let span = (loop_len - 1) as f64;
+            let period = 2.0 * span;
+            let mut phase = if *reverse {
+                (period - (*pos - ls).clamp(0.0, span)) + step
+            } else {
+                (*pos - ls) + step
+            };
+            if phase >= period {
+                phase -= floor_nonneg_f64(phase / period) * period;
+            }
+            if phase < 0.0 || !phase.is_finite() {
+                phase = 0.0;
+            }
+            if phase <= span {
+                *pos = ls + phase;
+                *reverse = false;
+            } else {
+                *pos = ls + (period - phase);
+                *reverse = true;
+            }
+            if *pos < ls {
+                *pos = ls;
+            } else if *pos >= le {
+                *pos = le - 1.0;
             }
         }
         LoopMode::None => {}

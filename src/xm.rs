@@ -32,6 +32,9 @@ const MAX_INSTRUMENTS: usize = 128;
 const MAX_SAMPLES_PER_INSTRUMENT: usize = 128;
 const MAX_ROWS: usize = 256;
 
+/// Cumulative decoded PCM byte limit across all samples in a single XM module (64 MiB).
+const MAX_TOTAL_SAMPLE_BYTES: usize = 64 * 1024 * 1024;
+
 #[inline]
 fn read_u8(data: &[u8], off: usize) -> Result<u8> {
     data.get(off)
@@ -177,6 +180,7 @@ fn validate_xm_structure(data: &[u8]) -> Result<()> {
         }
     }
 
+    let mut total_sample_bytes = 0usize;
     for _ in 0..hdr.instrument_count {
         let block_len = read_u32_le(data, pos)? as usize;
         if block_len < 29 {
@@ -213,6 +217,14 @@ fn validate_xm_structure(data: &[u8]) -> Result<()> {
             let is_16bit = (sample_type & 0x10) != 0;
             if is_16bit && (sample_len_bytes & 1) != 0 {
                 return Err(Error::InvalidSample("xm 16-bit sample byte length is odd"));
+            }
+            total_sample_bytes = total_sample_bytes
+                .checked_add(sample_len_bytes)
+                .ok_or(Error::OutOfRange("xm total sample bytes"))?;
+            if total_sample_bytes > MAX_TOTAL_SAMPLE_BYTES {
+                return Err(Error::OutOfRange(
+                    "xm total sample bytes exceed 64 MiB limit",
+                ));
             }
             cursor = cursor
                 .checked_add(sample_len_bytes)
@@ -291,6 +303,7 @@ pub fn parse_xm(data: &[u8]) -> Result<Module> {
     }
 
     let mut instruments = Vec::with_capacity(hdr.instrument_count as usize);
+    let mut total_sample_bytes = 0usize;
     for _ in 0..hdr.instrument_count {
         let block_len = read_u32_le(data, pos)? as usize;
         if block_len < 29 {
@@ -420,6 +433,14 @@ pub fn parse_xm(data: &[u8]) -> Result<Module> {
             is_16bit,
         ) in raw_headers
         {
+            total_sample_bytes = total_sample_bytes
+                .checked_add(len_bytes as usize)
+                .ok_or(Error::OutOfRange("xm total sample bytes"))?;
+            if total_sample_bytes > MAX_TOTAL_SAMPLE_BYTES {
+                return Err(Error::OutOfRange(
+                    "xm total sample bytes exceed 64 MiB limit",
+                ));
+            }
             let end = cursor
                 .checked_add(len_bytes as usize)
                 .ok_or(Error::OutOfRange("xm sample payload"))?;

@@ -4,8 +4,8 @@
 //!
 //! Sequence-only tracker modules (such as console `.XM` files whose sample headers store
 //! `length = 0` because waveforms live in an external SPU/VAB bank) can be rendered either:
-//! - through [`TrackerPlayer`](crate::TrackerPlayer) by supplying an [`ExternalSampleBank`]
-//!   that provides decoded mono 16-bit PCM frames on demand, or
+//! - through `TrackerPlayer` (requires the `alloc` feature) by supplying an
+//!   [`ExternalSampleBank`] that provides decoded mono 16-bit PCM frames on demand, or
 //! - by driving a hardware synthesizer directly via [`VoiceSink`].
 
 use crate::ir::LoopMode;
@@ -32,7 +32,7 @@ pub struct ExternalSample<'a> {
 /// Trait for supplying external waveforms to sequence-only tracker modules.
 ///
 /// Implement this trait in a hardware/console adapter (for example, decoding VAB/SPU-ADPCM
-/// tones to PCM) to render sequence-only `.XM` modules through [`crate::TrackerPlayer`].
+/// tones to PCM) to render sequence-only `.XM` modules through `TrackerPlayer`.
 pub trait ExternalSampleBank {
     /// Resolves external PCM for `(instrument_index, sample_index)` (both 0-based) and
     /// the declared `sample_name` from the module's sample header.
@@ -63,7 +63,7 @@ impl ExternalSampleBank for EmptySampleBank {
 /// Note-on descriptor emitted to a hardware [`VoiceSink`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VoiceNoteOn {
-    /// 0-based instrument index in [`crate::Module::instruments`].
+    /// 0-based instrument index in `Module::instruments`.
     pub instrument_index: usize,
     /// 0-based sample index within that instrument.
     pub sample_index: usize,
@@ -83,7 +83,7 @@ pub struct VoiceNoteOn {
 ///
 /// Adapters that wish to route tracker channels directly to hardware voices rather than
 /// using the built-in software PCM mixer can implement this trait and advance playback
-/// via [`crate::TrackerPlayer::step_tick_to_sink`].
+/// via `TrackerPlayer::step_tick_to_sink`.
 pub trait VoiceSink {
     /// Starts or retriggers a note on `channel`.
     fn note_on(&mut self, channel: usize, event: VoiceNoteOn);

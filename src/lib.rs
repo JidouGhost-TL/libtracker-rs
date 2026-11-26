@@ -35,7 +35,10 @@ pub use mod_fmt::{detect_mod, mod_channels_for_tag, parse_mod_header, MOD_MAGIC_
 #[cfg(feature = "alloc")]
 pub use mod_fmt::parse_mod;
 #[cfg(feature = "alloc")]
-pub use player::{ChannelSnapshot, RenderConfig, RenderResult, TrackerPlayer, DEFAULT_SAMPLE_RATE};
+pub use player::{
+    ChannelSnapshot, RenderConfig, RenderResult, TrackerPlayer, DEFAULT_SAMPLE_RATE,
+    MAX_SAMPLE_RATE,
+};
 pub use s3m::{detect_s3m, parse_s3m_header, S3M_MAGIC, S3M_MAGIC_OFFSET};
 #[cfg(feature = "alloc")]
 pub use s3m::parse_s3m;

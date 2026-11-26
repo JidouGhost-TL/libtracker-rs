@@ -21,15 +21,24 @@ pub(crate) fn pow2_f64(x: f64) -> f64 {
     let frac = x - (n as f64);
     let u = frac * core::f64::consts::LN_2;
 
-    // 10th-degree Taylor polynomial for exp(u) on u in [0, ln(2)).
-    let mut term = 1.0_f64;
-    let mut sum = 1.0_f64;
-    let mut k = 1.0_f64;
-    while k <= 10.0 {
-        term *= u / k;
-        sum += term;
-        k += 1.0;
-    }
+    // 10th-degree Horner polynomial for exp(u) on u in [0, ln(2)), avoiding divisions.
+    const C10: f64 = 1.0 / 3_628_800.0;
+    const C9: f64 = 1.0 / 362_880.0;
+    const C8: f64 = 1.0 / 40_320.0;
+    const C7: f64 = 1.0 / 5_040.0;
+    const C6: f64 = 1.0 / 720.0;
+    const C5: f64 = 1.0 / 120.0;
+    const C4: f64 = 1.0 / 24.0;
+    const C3: f64 = 1.0 / 6.0;
+    const C2: f64 = 0.5;
+
+    let sum = 1.0
+        + u * (1.0
+            + u * (C2
+                + u * (C3
+                    + u * (C4
+                        + u * (C5
+                            + u * (C6 + u * (C7 + u * (C8 + u * (C9 + u * C10)))))))));
 
     let exp_bits = ((n + 1023) as u64) << 52;
     f64::from_bits(exp_bits) * sum
@@ -43,6 +52,36 @@ fn floor_i32(x: f64) -> i32 {
         i - 1
     } else {
         i
+    }
+}
+
+/// `#![no_std]` floor for non-negative finite `f64` values.
+#[cfg(feature = "alloc")]
+#[inline]
+pub(crate) fn floor_nonneg_f64(x: f64) -> f64 {
+    if x <= 0.0 || !x.is_finite() {
+        return 0.0;
+    }
+    // Values >= 2^52 are already exact integers in IEEE-754 f64.
+    if x >= 4_503_599_627_370_496.0 {
+        return x;
+    }
+    let i = x as u64;
+    i as f64
+}
+
+/// `#![no_std]` ceiling to `usize` for positive finite `f64` values.
+#[cfg(feature = "alloc")]
+#[inline]
+pub(crate) fn ceil_usize(x: f64) -> usize {
+    if x <= 0.0 || !x.is_finite() {
+        return 0;
+    }
+    let f = x as usize;
+    if (f as f64) < x {
+        f.saturating_add(1)
+    } else {
+        f
     }
 }
 
