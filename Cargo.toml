@@ -1,0 +1,21 @@
+[package]
+name = "libtracker"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/JidouGhost-TL/libtracker-rs"
+documentation = "https://docs.rs/libtracker"
+description = "Hardware-neutral pure-Rust tracker module parser and playback engine for XM (including sequence-only external-bank variants), S3M, and MOD"
+keywords = ["tracker", "xm", "s3m", "mod", "audio"]
+categories = ["multimedia::audio", "no-std", "parser-implementations"]
+
+[features]
+default = ["std"]
+std = ["alloc"]
+alloc = []
+
+[[test]]
+name = "tracker_suite"
+required-features = ["alloc"]
